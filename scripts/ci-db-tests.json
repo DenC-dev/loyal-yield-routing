@@ -17,6 +17,9 @@
   "./internal/admin": [
     "TestEarnMaxHealthUsesSignedStateAndReportedWorker"
   ],
+  "./internal/agentmcp": [
+    "TestAccountOverviewEarnBalanceDB"
+  ],
   "./internal/bridge": [
     "TestTrackerStoresEachHashFromTheStatusThatCarriedIt"
   ],

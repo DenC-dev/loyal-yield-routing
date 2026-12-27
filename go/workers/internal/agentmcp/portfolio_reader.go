@@ -133,22 +133,25 @@ func (r *LivePortfolioReader) nowUTC() time.Time {
 
 func (r *LivePortfolioReader) readVaultStablecoinsRaw(ctx context.Context, owner solana.PublicKey) (uint64, error) {
 	if r.Chain == nil {
-		return 0, nil
+		return 0, errors.New("vault token balances need a chain client")
 	}
 	var totalRaw uint64
 	for _, prog := range []solana.PublicKey{tokenProgramID, token2022ID} {
 		_, accounts, err := r.Chain.TokenAccounts(ctx, owner, prog, rpc.CommitmentConfirmed, 0)
 		if err != nil {
-			continue
+			return 0, err
 		}
 		for i := range accounts {
-			ta, decErr := spl.DecodeTokenAccount(&accounts[i])
-			if decErr != nil {
+			// Anyone can send the vault an odd token; only a stablecoin account must decode.
+			data := accounts[i].Data
+			if len(data) < solana.PublicKeyLength || !stablecoinMints[solana.PublicKeyFromBytes(data[:solana.PublicKeyLength])] {
 				continue
 			}
-			if stablecoinMints[ta.Mint] {
-				totalRaw += ta.Amount
+			ta, err := spl.DecodeTokenAccount(&accounts[i])
+			if err != nil {
+				return 0, err
 			}
+			totalRaw += ta.Amount
 		}
 	}
 	return totalRaw, nil
@@ -166,10 +169,14 @@ func (r *LivePortfolioReader) readVaultSOL(ctx context.Context, owner solana.Pub
 	return &solVal
 }
 
+// readEarnVaultSummary reads the deployed balance from the observer's current
+// rows alone. The position's current_amount_raw is not a substitute: it keeps
+// the last deposit's value and includes idle cash, which the caller adds from
+// the chain. A held position the observer has not measured is an error, not zero.
 func (r *LivePortfolioReader) readEarnVaultSummary(ctx context.Context, settingsPDA string) (earnVaultDBSummary, error) {
 	var out earnVaultDBSummary
 	if r.YieldDB == nil {
-		return out, nil
+		return out, errors.New("Earn balances need the yield database")
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -183,51 +190,55 @@ func (r *LivePortfolioReader) readEarnVaultSummary(ctx context.Context, settings
 		return out, err
 	}
 
-	var vaultID int64
+	var principalRaw int64
 	err = tx.QueryRow(qCtx, `
-		SELECT id
-		FROM loyal_yield.managed_vaults
-		WHERE active = TRUE AND settings = $1 AND vault_index = 1
-		ORDER BY last_seen_at DESC, id DESC
-		LIMIT 1
-	`, settingsPDA).Scan(&vaultID)
-	if err == nil {
-		var reserveSum int64
-		if sumErr := tx.QueryRow(qCtx, `
-			SELECT COALESCE(SUM(amount_raw), 0)
-			FROM loyal_yield.vault_reserve_positions_current
-			WHERE vault_id = $1
-			  AND amount_raw > 0
-			  AND COALESCE(planning_metadata->>'amountSemantics', planning_metadata->>'amount_semantics', '') IN (
-			    'kamino_redeemable_liquidity',
-			    'redeemable_liquidity_amount'
-			  )
-		`, vaultID).Scan(&reserveSum); sumErr == nil && reserveSum > 0 {
-			out.DeployedRaw = uint64(reserveSum)
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return out, err
-	}
-
-	var currentRaw, principalRaw int64
-	err = tx.QueryRow(qCtx, `
-		SELECT current_amount_raw, principal_amount_raw
+		SELECT principal_amount_raw
 		FROM loyal_yield.user_yield_positions
 		WHERE settings = $1 AND vault_index = 1 AND status = 'active'
 		ORDER BY updated_at DESC, id DESC
 		LIMIT 1
-	`, settingsPDA).Scan(&currentRaw, &principalRaw)
-	if err == nil {
-		out.HasPosition = true
-		if principalRaw > 0 {
-			out.PrincipalRaw = uint64(principalRaw)
-		}
-		if out.DeployedRaw == 0 && currentRaw > 0 {
-			out.DeployedRaw = uint64(currentRaw)
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	`, settingsPDA).Scan(&principalRaw)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
 	}
+	if err == nil {
+		out.HasPosition = true
+		out.PrincipalRaw = uint64(max(principalRaw, 0))
+	}
+
+	var observed bool
+	var deployedRaw, unmeasured int64
+	err = tx.QueryRow(qCtx, `
+		WITH vault AS (
+			SELECT id
+			FROM loyal_yield.managed_vaults
+			WHERE active = TRUE AND settings = $1 AND vault_index = 1
+			ORDER BY last_seen_at DESC, id DESC
+			LIMIT 1
+		), reserves AS (
+			SELECT amount_raw,
+			       COALESCE(planning_metadata->>'amountSemantics', planning_metadata->>'amount_semantics', '') IN (
+			         'kamino_redeemable_liquidity',
+			         'redeemable_liquidity_amount'
+			       ) AS redeemable
+			FROM loyal_yield.vault_reserve_positions_current
+			WHERE vault_id = (SELECT id FROM vault) AND amount_raw > 0
+		)
+		SELECT EXISTS (
+		         SELECT 1 FROM loyal_yield.vault_position_snapshots
+		         WHERE vault_id = (SELECT id FROM vault) AND is_current
+		       ),
+		       COALESCE(SUM(amount_raw) FILTER (WHERE redeemable), 0)::bigint,
+		       COUNT(*) FILTER (WHERE NOT redeemable)
+		FROM reserves
+	`, settingsPDA).Scan(&observed, &deployedRaw, &unmeasured)
+	if err != nil {
+		return out, err
+	}
+	if unmeasured > 0 || (out.HasPosition && !observed) {
+		return out, errors.New("Earn position has no redeemable balance observation")
+	}
+	out.DeployedRaw = uint64(deployedRaw)
 
 	var apyBps int64
 	if err := tx.QueryRow(qCtx, `
@@ -265,11 +276,16 @@ func (r *LivePortfolioReader) AccountOverview(ctx context.Context, wallet, setti
 	vault0Addr, _, err0 := squads.SmartAccountAddress(settingsKey, 0)
 	vault1Addr, _, err1 := squads.SmartAccountAddress(settingsKey, 1)
 	vault2Addr, _, err2 := squads.SmartAccountAddress(settingsKey, earnmax.AccountIndex)
+	if err0 != nil || err1 != nil {
+		return out, errors.Join(err0, err1)
+	}
 
 	var (
 		v0StableRaw uint64
+		v0Err       error
 		v0SOL       *float64
 		v1IdleRaw   uint64
+		v1IdleErr   error
 		earnSummary earnVaultDBSummary
 		earnDBErr   error
 		emSummary   *earnmax.Summary
@@ -277,34 +293,19 @@ func (r *LivePortfolioReader) AccountOverview(ctx context.Context, wallet, setti
 	)
 
 	g, gCtx := errgroup.WithContext(ctx)
-	if r.Chain != nil && err0 == nil {
-		g.Go(func() error {
-			if raw, err := r.readVaultStablecoinsRaw(gCtx, vault0Addr); err == nil {
-				v0StableRaw = raw
-			}
-			v0SOL = r.readVaultSOL(gCtx, vault0Addr)
-			return nil
-		})
-	}
-	if r.Chain != nil && err1 == nil {
-		g.Go(func() error {
-			if raw, err := r.readVaultStablecoinsRaw(gCtx, vault1Addr); err == nil {
-				v1IdleRaw = raw
-			}
-			return nil
-		})
-	}
-	if r.YieldDB != nil && err1 == nil {
-		g.Go(func() error {
-			sum, err := r.readEarnVaultSummary(gCtx, settingsKey.String())
-			if err != nil {
-				earnDBErr = err
-				return nil
-			}
-			earnSummary = sum
-			return nil
-		})
-	}
+	g.Go(func() error {
+		v0StableRaw, v0Err = r.readVaultStablecoinsRaw(gCtx, vault0Addr)
+		v0SOL = r.readVaultSOL(gCtx, vault0Addr)
+		return nil
+	})
+	g.Go(func() error {
+		v1IdleRaw, v1IdleErr = r.readVaultStablecoinsRaw(gCtx, vault1Addr)
+		return nil
+	})
+	g.Go(func() error {
+		earnSummary, earnDBErr = r.readEarnVaultSummary(gCtx, settingsKey.String())
+		return nil
+	})
 	if r.EarnMax != nil && err2 == nil {
 		g.Go(func() error {
 			summary, err := r.EarnMax.Summary(gCtx, settingsKey)
@@ -332,6 +333,10 @@ func (r *LivePortfolioReader) AccountOverview(ctx context.Context, wallet, setti
 		SolBalance:  v0SOL,
 		Status:      "active",
 	}
+	if v0Err != nil {
+		v0.Status = "unavailable"
+		out.Warnings = append(out.Warnings, "Cash balance is temporarily unavailable; it is not zero and is missing from the total.")
+	}
 	v1 := VaultBalanceSummary{
 		VaultIndex:   1,
 		Name:         "Earn",
@@ -349,8 +354,9 @@ func (r *LivePortfolioReader) AccountOverview(ctx context.Context, wallet, setti
 	if earnSummary.DeployedRaw > 0 {
 		v1.PendingNote = fmt.Sprintf("$%.2f deployed in Kamino lending · $%.2f idle in vault", v1DeployedUSDC, v1IdleUSDC)
 	}
-	if earnDBErr != nil {
-		out.Warnings = append(out.Warnings, "Earn deployed Kamino position lookup temporarily unavailable; Earn balance reflects idle vault tokens only.")
+	if earnDBErr != nil || v1IdleErr != nil {
+		v1 = VaultBalanceSummary{VaultIndex: 1, Name: "Earn", Address: vault1Addr.String(), ApyPct: earnSummary.ApyPct, Status: "unavailable"}
+		out.Warnings = append(out.Warnings, "Earn balance is temporarily unavailable; it is not zero and is missing from the total.")
 	}
 
 	v2 := VaultBalanceSummary{

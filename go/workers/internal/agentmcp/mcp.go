@@ -377,6 +377,9 @@ func (s *Service) callTool(ctx context.Context, ac AuthContext, name string, raw
 		if err == nil {
 			payload = overview
 			summary = fmt.Sprintf("Total USDC equivalent: $%.2f (Idle Cash: $%.2f across %d vaults).", overview.TotalUsdcEquivalent, overview.IdleCashUsdc, len(overview.Vaults))
+			for _, warning := range overview.Warnings {
+				summary += " " + warning
+			}
 		}
 
 	case "get_history":

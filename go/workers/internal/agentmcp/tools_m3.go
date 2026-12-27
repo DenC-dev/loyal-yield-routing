@@ -278,6 +278,7 @@ func (s *Service) handleToolMoveInternal(ctx context.Context, ac AuthContext, ra
 	// Check source vault live balance & Earn deployed-vs-idle availability
 	var (
 		balanceKnown            bool
+		balanceUnavailable      bool
 		sourceAvailableUSDC     float64
 		sourceIdleUSDC          float64
 		sourceDeployedUSDC      float64
@@ -294,6 +295,11 @@ func (s *Service) handleToolMoveInternal(ctx context.Context, ac AuthContext, ra
 						continue
 					}
 					if v.Status == "unavailable" {
+						// An unread Cash or Earn balance is neither sufficient nor zero.
+						if fromIdx != 2 {
+							balanceUnavailable, sufficientBalance = true, false
+							warnings = append(warnings, fmt.Sprintf("The %s balance is temporarily unavailable, so this move cannot be checked. Try again shortly.", fromLabel))
+						}
 						break
 					}
 					balanceKnown = true
@@ -345,6 +351,7 @@ func (s *Service) handleToolMoveInternal(ctx context.Context, ac AuthContext, ra
 			"requires_earn_onboarding":    needsEarnOnboarding,
 			"requires_earn_unwind_in_app": requiresEarnUnwindInApp,
 			"sufficient_balance":          sufficientBalance,
+			"source_balance_unavailable":  balanceUnavailable,
 			"daily_used_usd":              fmt.Sprintf("%.2f", guard.DailyUsedUSD),
 			"daily_cap_usd":               fmt.Sprintf("%.2f", guard.DailyCapUSD),
 			"warnings":                    warnings,
@@ -376,6 +383,9 @@ func (s *Service) handleToolMoveInternal(ctx context.Context, ac AuthContext, ra
 	idemp := strings.TrimSpace(args.IdempotencyKey)
 	if idemp == "" {
 		return nil, "", fmt.Errorf("idempotency_key is required in execute mode")
+	}
+	if balanceUnavailable {
+		return nil, "", fmt.Errorf("source_balance_unavailable: the %s balance could not be read; nothing was moved, try again shortly", fromLabel)
 	}
 	if !sufficientBalance {
 		return nil, "", fmt.Errorf("insufficient_balance: requested %s USDC from %s but available balance is $%.2f", formattedAmt, fromLabel, sourceAvailableUSDC)
